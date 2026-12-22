@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurora SSD: Arch Linux + KDE Plasma en un SSD externo</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.55 -apple-system, "Helvetica Neue", sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1.2rem; }
+  h1 { font-size: 1.7rem; margin-bottom: .2rem; }
+  h2 { font-size: 1.2rem; margin-top: 2.2rem; border-bottom: 1px solid color-mix(in srgb, currentColor 25%, transparent); padding-bottom: .3rem; }
+  code, pre { font: 13.5px/1.5 ui-monospace, Menlo, monospace; }
+  pre { background: color-mix(in srgb, currentColor 8%, transparent); padding: .8rem 1rem; border-radius: 8px; overflow-x: auto; }
+  .nota { border-left: 4px solid #d9822b; padding: .5rem 1rem; margin: 1rem 0; background: color-mix(in srgb, #d9822b 10%, transparent); }
+  .ok { border-left-color: #2e9e5b; background: color-mix(in srgb, #2e9e5b 10%, transparent); }
+  li { margin: .35rem 0; }
+  small { opacity: .75; }
+</style>
+</head>
+<body>
+<h1>Aurora SSD</h1>
+<p><small>Arch Linux ARM + KDE Plasma + Steam, FEX y gamescope en un SSD externo, para Mac con Apple Silicon. Proyecto independiente, no oficial.</small></p>
+
+<p>Son dos partes: el <strong>Aurora Installer</strong> oficial (incluido tal cual, firmado por su autor) instala el sistema, y la herramienta <strong>aurora-ssd</strong> lo pasa después al SSD externo desde el propio Linux.</p>
+
+<div class="nota">
+<strong>Lo que conviene saber antes.</strong>
+<ul>
+<li>Un Mac con Apple Silicon solo arranca desde su disco interno. Por eso el arranque (entre 4 y 8 GB, según el modelo) se queda en el interno y <strong>todo lo demás</strong> (sistema, programas, juegos, tu carpeta personal) va al SSD externo.</li>
+<li>El instalador pide más espacio del que Linux ocupa: con Arch + KDE en un Mac mini M4 exigió 43 GB disponibles, además de lo que reserva para las actualizaciones de macOS. Tras pasar el sistema al SSD, la antigua partición de sistema del interno queda sin uso; aurora-ssd no la toca ni la devuelve a macOS.</li>
+<li>La partición del SSD que elijas <strong>se borra entera</strong>. Las demás particiones de ese disco y la tabla de particiones no se tocan. La herramienta se niega a usar particiones exFAT, FAT, APFS o Mac OS Plus.</li>
+<li>El SSD debe estar conectado siempre que arranques Linux. Sin él, Linux no arranca (macOS sigue arrancando normal).</li>
+<li>Haz una copia de seguridad antes de empezar.</li>
+</ul>
+</div>
+
+<h2>0. Prepara el SSD</h2>
+<ul>
+<li>Decide qué partición del SSD externo vas a dedicar a Linux. Tiene que existir ya (aurora-ssd no crea ni cambia particiones) y medir al menos lo mismo que la partición de sistema que cree el instalador (decenas de GB; lo normal es usar cientos). Puede estar sin formato o tener NTFS, ext4, Btrfs, XFS o F2FS. Si aurora-ssd la rechaza por «datos sin identificar», formatéala tú antes como ext4.</li>
+<li>Puerto recomendado: un USB-C <strong>frontal</strong> del Mac mini (USB 3). Usa un cable y un puerto solo USB si puedes. Un puerto Thunderbolt trasero está previsto, pero ese camino no se ha podido probar: una caja USB4 puede cambiar de USB a PCIe con el sistema en marcha. aurora-ssd comprueba en tu Mac cómo llegó el disco antes de borrar nada.</li>
+</ul>
+
+<h2>1. Instala Aurora (en macOS)</h2>
+<ol>
+<li>Abre <strong>Aurora Installer</strong> desde esta imagen de disco.</li>
+<li>Elige <strong>Arch Linux ARM</strong> con escritorio <strong>KDE Plasma</strong>.</li>
+<li>En el paso del espacio deja el tamaño mínimo que ofrezca y <strong>desmarca «Encrypt the Aurora disk»</strong>. aurora-ssd no admite todavía el disco cifrado.</li>
+<li>Instala. Al terminar, el instalador explica cómo acabar en Recuperación: apaga, mantén pulsado el botón de encendido, elige Aurora y sigue el asistente.</li>
+<li>Reinicia: entra en Arch Linux y completa la configuración inicial de KDE (usuario, red).</li>
+</ol>
+
+<h2>2. Prepara el paso al SSD (en Linux)</h2>
+<p>Con el SSD conectado, abre Konsole:</p>
+<pre>curl -fsSLO https://github.com/LukeOkk/aurora-ssd/releases/latest/download/aurora-ssd
+sudo install -m 755 aurora-ssd /usr/local/sbin/aurora-ssd
+sudo aurora-ssd</pre>
+<p>Te muestra las particiones del SSD y te pide elegir el destino. Después prepara el arranque para que vea ese disco y te pide <strong>reiniciar</strong> con el SSD conectado en el mismo puerto. Reinicia siempre después de este paso. Todavía no se ha borrado nada.</p>
+<p><small>Sin red: copia <code>aurora-ssd/aurora-ssd</code> de esta imagen a un pendrive.</small></p>
+
+<h2>3. Mueve el sistema</h2>
+<pre>sudo aurora-ssd</pre>
+<p>Comprueba que el arranque vio el SSD. Si no lo vio, se detiene y te explica por qué, sin borrar nada. Si todo está bien, te pide escribir <code>BORRAR</code> y el nombre de la partición, y copia el sistema en caliente. Puedes seguir usando el equipo, pero <strong>no desconectes el SSD, no suspendas y no apagues</strong> mientras dure. Si se va la luz a mitad, el sistema sigue entero en el disco interno: arranca, ejecuta el mismo comando y la copia empieza de nuevo (no se reanuda). Esa recuperación es la parte menos probada.</p>
+<p>Al acabar, reinicia. El sistema ya vive en el SSD y ocupa toda la partición.</p>
+
+<h2>4. Juegos</h2>
+<pre>sudo aurora-ssd gaming</pre>
+<p>Actualiza el sistema e instala Steam (cliente ARM64 de Aurora), FEX, gamescope y GameMode, y añade el lanzador «Steam (gamescope)».</p>
+
+<h2>Volver a macOS y desinstalar</h2>
+<ul>
+<li>macOS: apaga, mantén pulsado el botón de encendido y elige Macintosh HD.</li>
+<li>Estado en cualquier momento: <code>sudo aurora-ssd status</code>.</li>
+<li>Para quitar Linux: en macOS abre Aurora Installer y usa su opción de borrado para lo del disco interno. La partición del SSD se vuelve a formatear con Utilidad de Discos.</li>
+</ul>
+
+<h2>Qué está comprobado</h2>
+<p>El detalle, con lo que se probó y lo que no, está en <code>docs/validacion-vm.md</code> del repositorio: <a href="https://github.com/LukeOkk/aurora-ssd">github.com/LukeOkk/aurora-ssd</a>.</p>
+</body>
+</html>

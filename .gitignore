@@ -1,0 +1,11 @@
+.DS_Store
+/build/
+/dist/
+/work/
+*.dmg
+*.img
+*.qcow2
+*.zip
+*.part[0-9][0-9]
+__pycache__/
+graphify-out/

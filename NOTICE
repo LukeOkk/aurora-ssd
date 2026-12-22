@@ -1,0 +1,16 @@
+aurora-ssd is an independent, unofficial project. It is not affiliated with,
+endorsed by or supported by Aurora Silicon, Asahi Linux, Arch Linux ARM, Valve
+or Apple.
+
+The disk image built by macos/build-dmg.sh bundles, unmodified:
+
+  Aurora Installer (https://github.com/aurora-silicon/aurora-installer)
+  Official release build, signed and notarized by its publisher.
+  License: MIT, see licenses/aurora-installer-LICENSE.txt
+  The exact release tag and SHA-256 are pinned in macos/build-dmg.sh.
+
+aurora-ssd itself (linux/, macos/, tests/, docs/) is MIT licensed; see LICENSE.
+
+"Aurora", "Arch Linux", "KDE", "Plasma", "Steam", "Mac" and other names are
+trademarks of their respective owners and are used only to describe
+compatibility.

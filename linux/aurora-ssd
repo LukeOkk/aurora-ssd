@@ -1,0 +1,1924 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# Copyright (c) 2026 aurora-ssd contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
+# aurora-ssd moves the root file system of an Aurora Alarm (Arch Linux ARM)
+# installation from the internal disk to one existing partition of an external
+# disk, while the system runs, with `btrfs replace`. The boot chain (the EFI
+# partition and /boot) stays on the internal disk, and the file system keeps
+# its UUID, so neither fstab nor the boot entries change.
+#
+# Invariant: on the external disk this script writes only inside the partition
+# the user picked. It never changes a partition table (type GUIDs included),
+# never writes to a whole disk and never writes to another partition.
+
+set -euo pipefail
+
+VERSION=0.1.0
+PROG=aurora-ssd
+
+# Paths are plain variables so the unit tests can source this file and point
+# them at a fake tree. Nothing reads them from the environment.
+SYSFS=/sys
+PROCFS=/proc
+ETC_DIR=/etc/aurora-ssd
+STATE_DIR=/var/lib/aurora-ssd
+RUN_DIR=/run/aurora-ssd
+LOG_FILE=/var/log/aurora-ssd.log
+DROPIN=/etc/mkinitcpio.conf.d/95-aurora-ssd.conf
+HOOK=/etc/initcpio/install/aurora-ssd
+BOOT_DIR=/boot
+ESP_DIR=/boot/efi
+MODULES_DIR=/usr/lib/modules
+IMAGE_LAYOUT=/etc/aurora/image-layout
+ENCRYPT_STATE=/boot/omarchy/encrypt.state
+FSTAB=/etc/fstab
+LOCAL_DIR=/usr/local
+# Aurora's own initramfs rebuilds take this lock; so does this script.
+INITRD_LOCK=/run/aurora-initrd-keymap.lock
+
+PROBE_SECONDS=45
+REPLACE_UNIT=aurora-ssd-replace
+MAX_SYSFS_NODES=256
+
+DRY_RUN=0
+LOG_READY=0
+INTERRUPTED=0
+
+# Modules that may be on the way to a USB or USB4/Thunderbolt disk on Apple
+# Silicon. The hook adds the ones the kernel has; the others are skipped.
+OPTIONAL_MODULES=(
+    usb_storage uas sd_mod xhci_hcd xhci_plat_hcd xhci_pci nvme nvme_core
+    thunderbolt thunderbolt_apple typec tps6598x dwc3 dwc3_apple phy_apple_atc
+)
+
+# Facts about the running system; read_system fills them in.
+ROOT_NODE='' ROOT_TYPE='' ROOT_DISK='' ROOT_PARTUUID='' ROOT_SIZE=0 ROOT_FSID=''
+BOOT_NODE='' BOOT_DISK='' ESP_DISK=''
+
+# The chosen partition (ETC_DIR/target.conf) and the progress (STATE_DIR/state).
+TARGET_PARTUUID='' TARGET_TRANSPORT='' PREPARED_BOOT_ID=''
+STATE_STAGE='' STATE_STARTED='' STATE_SOURCE=''
+
+# ---------------------------------------------------------------------------
+# Messages
+# ---------------------------------------------------------------------------
+
+# The log never gets serial numbers, labels or Thunderbolt IDs.
+log() {
+    ((LOG_READY && !DRY_RUN)) || return 0
+    printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+say() {
+    if (($#)); then printf '%s\n' "$@"; else printf '\n'; fi
+}
+
+warn() {
+    printf 'AVISO: %s\n' "$1" >&2
+    shift
+    if (($#)); then printf '       %s\n' "$@" >&2; fi
+}
+
+die() {
+    log "error: $1"
+    printf '%s: %s\n' "$PROG" "$1" >&2
+    shift
+    if (($#)); then printf '  %s\n' "$@" >&2; fi
+    exit 1
+}
+
+human() {
+    # Bytes as a short Spanish figure: 12884901888 -> 12,0 GiB
+    local -a units=(B KiB MiB GiB TiB)
+    local n=$1 scale=1 i=0
+    while ((i < 4 && n / scale >= 1024)); do
+        scale=$((scale * 1024))
+        i=$((i + 1))
+    done
+    if ((i == 0)); then
+        printf '%d B\n' "$n"
+    else
+        printf '%d,%d %s\n' $((n / scale)) $((n % scale * 10 / scale)) "${units[i]}"
+    fi
+}
+
+pad() {
+    # printf counts bytes; accented text needs characters.
+    local text=$1 width=$2
+    printf '%s%*s' "$text" $((${#text} < width ? width - ${#text} : 0)) ''
+}
+
+run() {
+    # Run a command that changes something, or only show it with --dry-run.
+    if ((DRY_RUN)); then
+        if [[ $1 == user_locale ]]; then shift; fi
+        printf '[simulación]'
+        printf ' %q' "$@"
+        printf '\n'
+        return 0
+    fi
+    log "run: $*"
+    "$@"
+}
+
+usage() {
+    cat <<EOF
+$PROG $VERSION
+Mueve el sistema de Aurora Alarm (Arch Linux ARM) del disco interno a una
+partición que ya existe en un SSD externo, sin reinstalar y en marcha.
+
+Uso: sudo $PROG [--dry-run] [orden]
+
+Sin orden, el asistente ejecuta la etapa que toca.
+
+Órdenes:
+  status                       etapa, raíz actual, destino y última sonda
+  prepare [--target /dev/XXX]  elige la partición y prepara el arranque;
+                               todavía no borra nada
+  migrate                      mueve la raíz a la partición elegida y BORRA
+                               lo que haya en ella
+  unprepare                    deshace «prepare» (solo antes de migrar)
+  gaming [--session]           instala Steam, FEX, gamescope y GameMode;
+                               --session añade una sesión propia experimental
+
+Opciones:
+  --dry-run   muestra lo que haría, sin cambiar nada
+  --help      esta ayuda
+  --version   la versión
+
+Qué no hace nunca: tocar la tabla de particiones u otras particiones, ni
+aceptar un destino exFAT, FAT, APFS, HFS+, LUKS, LVM, RAID, ZFS o swap. No hay
+ninguna opción para forzarlo.
+
+El arranque (partición EFI y /boot) se queda en el disco interno: el Mac
+necesita el SSD conectado para arrancar Linux.
+
+Solo para las pruebas automáticas: AURORA_SSD_TEST_CONFIRM responde a la
+confirmación de «migrate» y tiene que valer exactamente «BORRAR <partición>».
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Small readers
+# ---------------------------------------------------------------------------
+
+blk() {
+    # blk COLUMN NODE: one lsblk property of a block device, not its children's.
+    local value
+    value=$(lsblk -dnbro "$1" -- "$2" 2>/dev/null) || return 1
+    printf '%s\n' "${value%%$'\n'*}"
+}
+
+read_kv() {
+    # read_kv FILE KEY: the value of the first KEY=value line. Never evaluates it.
+    local line
+    [[ -r $1 ]] || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line == "$2="* ]]; then
+            printf '%s\n' "${line#*=}"
+            return 0
+        fi
+    done < "$1"
+    return 1
+}
+
+boot_id() {
+    cat "$PROCFS/sys/kernel/random/boot_id"
+}
+
+node_of_partuuid() {
+    # The partition with this PARTUUID; fails when there is none or several (cloned disks).
+    local name uuid found=''
+    while read -r name uuid; do
+        [[ -n $uuid && ${uuid,,} == "${1,,}" ]] || continue
+        [[ -z $found ]] || return 2
+        found=$name
+    done < <(lsblk -nrpo NAME,PARTUUID 2>/dev/null)
+    [[ -n $found ]] || return 1
+    printf '%s\n' "$found"
+}
+
+cmdline_root() {
+    # The root= the kernel was started with; the last one wins.
+    local value='' word
+    local -a words
+    read -ra words < "$PROCFS/cmdline" || true
+    for word in "${words[@]}"; do
+        if [[ $word == root=* ]]; then value=${word#root=}; fi
+    done
+    printf '%s\n' "$value"
+}
+
+# ---------------------------------------------------------------------------
+# Btrfs, as the kernel sees it
+# ---------------------------------------------------------------------------
+
+btrfs_fsid_of() {
+    # btrfs_fsid_of KNAME: the mounted btrfs that has this device open.
+    local link
+    for link in "$SYSFS"/fs/btrfs/*/devices/"$1"; do
+        if [[ -L $link || -e $link ]]; then
+            link=${link%/devices/*}
+            printf '%s\n' "${link##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+btrfs_members() {
+    # Kernel names of the devices of a mounted btrfs, one per line.
+    local link
+    for link in "$SYSFS/fs/btrfs/$1/devices"/*; do
+        if [[ -L $link || -e $link ]]; then printf '%s\n' "${link##*/}"; fi
+    done
+}
+
+btrfs_devids() {
+    # Its device IDs, without 0, which is the target of a replace that is running.
+    local dir
+    for dir in "$SYSFS/fs/btrfs/$1/devinfo"/*; do
+        if [[ -d $dir && ${dir##*/} != 0 ]]; then printf '%s\n' "${dir##*/}"; fi
+    done
+}
+
+replace_status() {
+    btrfs replace status -1 / 2>/dev/null || true
+}
+
+super_field() {
+    # super_field FIELD NODE: one field of the btrfs superblock of a partition.
+    local key value _rest
+    while read -r key value _rest; do
+        if [[ $key == "$1" ]]; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done < <(btrfs inspect-internal dump-super -F "$2" 2>/dev/null)
+    return 1
+}
+
+is_half_copy() {
+    # An unfinished copy of this very root: its UUID and device ID 0, which only
+    # the target of a replace that has not ended has.
+    [[ -n $ROOT_FSID && $(super_field magic "$1") == _BHRfS_M && $(super_field fsid "$1") == "$ROOT_FSID" &&
+        $(super_field dev_item.devid "$1") == 0 ]]
+}
+
+clear_half_copy() {
+    # Two partitions with the UUID of the root can keep the system from
+    # starting. The early probe puts that right at every boot, so this has to be
+    # done before the probe goes away or looks for another partition.
+    local node
+    [[ -n $STATE_STARTED ]] || return 0
+    if ! node=$(node_of_partuuid "$STATE_STARTED"); then
+        warn 'el SSD de una copia anterior no está conectado. Si aquella copia se cortó a medias, esa partición' \
+            'lleva el mismo UUID que tu sistema: no arranques Linux con ese SSD conectado sin haberla formateado' \
+            'antes (conéctalo con el sistema ya en marcha).'
+        return 0
+    fi
+    if is_half_copy "$node"; then
+        say "Se anula la copia a medias que quedó en ${node##*/}."
+        # The 8 bytes of its btrfs signature, 64 KiB into the partition.
+        run dd if=/dev/zero of="$node" bs=1 seek=65600 count=8 conv=notrunc,fsync status=none
+        run udevadm trigger --action=change --settle "$node" "$ROOT_NODE"
+    fi
+}
+
+replace_running() {
+    local operation=''
+    { read -r operation < "$SYSFS/fs/btrfs/$ROOT_FSID/exclusive_operation"; } 2>/dev/null || true
+    [[ $operation == 'device replace' || $(replace_status) == *'% done'* ]]
+}
+
+# ---------------------------------------------------------------------------
+# The way to the disk
+# ---------------------------------------------------------------------------
+
+# The bus a disk is on, from its sysfs path. The initramfs probe carries this
+# very function (declare -f), so both ends always agree: POSIX sh only.
+transport_of() {
+    case $1 in
+        */usb[0-9]*/*) echo usb ;;
+        */nvme/nvme[0-9]*/* | */nvme-subsystem/*) echo nvme ;;
+        */virtio[0-9]*/*) echo virtio ;;
+        */ata[0-9]*/*) echo ata ;;
+        */mmc_host/*) echo mmc ;;
+        *) echo other ;;
+    esac
+}
+
+current_transport() {
+    transport_of "$(readlink -f -- "$SYSFS/class/block/$1")"
+}
+
+transport_name() {
+    case $1 in
+        usb) echo USB ;;
+        nvme) echo 'NVMe (PCIe)' ;;
+        none | '') echo 'ninguno' ;;
+        *) echo "$1" ;;
+    esac
+}
+
+path_modules() {
+    # path_modules KNAME: the driver modules on the way to a block device, one
+    # per line: those of its ancestors in sysfs and, through the supplier:*
+    # device links, those of what every ancestor depends on (PHYs, Type-C
+    # controllers, IOMMUs...), and so on up to MAX_SYSFS_NODES devices.
+    local dir link module nodes=0
+    local -A seen=()
+    local -a queue=()
+    dir=$(readlink -f -- "$SYSFS/class/block/$1") || return 1
+    queue=("$dir")
+    if [[ $dir == */nvme-subsystem/* ]]; then
+        # A multipath NVMe disk is virtual; the controllers its subsystem links
+        # to are the real path.
+        link=${dir#*/nvme-subsystem/}
+        for link in "${dir%%/nvme-subsystem/*}/nvme-subsystem/${link%%/*}"/nvme[0-9]*; do
+            if [[ -L $link ]]; then queue+=("$(readlink -f -- "$link")"); fi
+        done
+    fi
+    while ((${#queue[@]})); do
+        dir=${queue[0]}
+        queue=("${queue[@]:1}")
+        while [[ $dir == "$SYSFS"/devices/* && -z ${seen[$dir]:-} ]]; do
+            seen[$dir]=1
+            nodes=$((nodes + 1))
+            if ((nodes > MAX_SYSFS_NODES)); then return 0; fi
+            if [[ -e $dir/driver/module ]]; then
+                module=$(readlink -f -- "$dir/driver/module")
+                printf '%s\n' "${module##*/}"
+            fi
+            for link in "$dir"/supplier:*; do
+                if [[ -e $link/supplier ]]; then queue+=("$(readlink -f -- "$link/supplier")"); fi
+            done
+            dir=${dir%/*}
+        done
+    done
+}
+
+kernel_releases() {
+    # The kernels mkinitcpio builds an initramfs for.
+    local file name
+    for file in "$MODULES_DIR"/*/pkgbase; do
+        [[ -r $file ]] || continue
+        read -r name < "$file" || true
+        [[ -n $name && -e $BOOT_DIR/vmlinuz-$name ]] || continue
+        file=${file%/pkgbase}
+        printf '%s\n' "${file##*/}"
+    done
+}
+
+loadable_modules() {
+    # Keep, from the module names on stdin, the ones every kernel knows and at
+    # least one has as a file: a name it does not know makes mkinitcpio fail.
+    local module release where found
+    local -a releases=()
+    local -A done_modules=()
+    mapfile -t releases < <(kernel_releases)
+    while IFS= read -r module; do
+        module=${module//-/_}
+        [[ -n $module && -z ${done_modules[$module]:-} ]] || continue
+        done_modules[$module]=1
+        found=0
+        for release in "${releases[@]}"; do
+            where=$(modinfo -k "$release" -F filename "$module" 2>/dev/null) || { found=0; break; }
+            if [[ $where == /* ]]; then found=1; fi
+        done
+        if ((found)); then printf '%s\n' "$module"; fi
+    done
+}
+
+thunderbolt_devices() {
+    # The Thunderbolt/USB4 devices plugged into this Mac, parents first, as
+    # "AUTHORIZED UNIQUE_ID". The Mac's own routers (domain-0) are left out.
+    local dir name authorized id
+    for dir in "$SYSFS"/bus/thunderbolt/devices/*; do
+        [[ -r $dir/authorized && -r $dir/unique_id ]] || continue
+        name=${dir##*/}
+        [[ $name != *-0 ]] || continue
+        read -r authorized < "$dir/authorized" || continue
+        read -r id < "$dir/unique_id" || continue
+        [[ $id =~ ^[0-9a-fA-F-]+$ ]] || continue
+        printf '%s %s %s\n' "$(readlink -f -- "$dir" | tr -cd / | wc -c | tr -d ' ')" "$authorized" "$id"
+    done | sort -n | cut -d' ' -f2-
+}
+
+thunderbolt_rules() {
+    # udev rules for the initramfs, where boltd does not run: authorize the
+    # devices that are authorized now, so the disk arrives over PCIe there too.
+    local authorized id
+    while read -r authorized id; do
+        [[ $authorized != 0 ]] || continue
+        printf '%s, %s, %s, %s, %s, %s\n' 'ACTION=="add|change"' 'SUBSYSTEM=="thunderbolt"' \
+            'ENV{DEVTYPE}=="thunderbolt_device"' "ATTR{unique_id}==\"$id\"" 'ATTR{authorized}=="0"' \
+            'ATTR{authorized}="1"'
+    done < <(thunderbolt_devices)
+}
+
+unauthorized_thunderbolt() {
+    local authorized _id
+    while read -r authorized _id; do
+        if [[ $authorized == 0 ]]; then return 0; fi
+    done < <(thunderbolt_devices)
+    return 1
+}
+
+warn_thunderbolt() {
+    # warn_thunderbolt TRANSPORT: a USB4 enclosure that fell back to USB leaves
+    # the bus and comes back as a PCIe disk the moment something authorizes it.
+    [[ $1 == usb ]] && unauthorized_thunderbolt || return 0
+    warn 'hay un dispositivo Thunderbolt/USB4 conectado sin autorizar y el SSD está llegando por USB.' \
+        'Si es la caja del SSD, NO la autorices en los ajustes de KDE con el sistema en marcha: el disco' \
+        'desaparecería del USB para volver como PCIe y la raíz se quedaría sin disco. Para usarlo por' \
+        'Thunderbolt: antes de migrar, autorízala, comprueba que aparece como nvme y repite «prepare».' \
+        'Para dejarlo en USB, desactiva la autorización automática: boltctl config auth-mode disabled'
+}
+
+# ---------------------------------------------------------------------------
+# What is on a partition, and whether it may be overwritten
+# ---------------------------------------------------------------------------
+
+zeros() {
+    # zeros NODE OFFSET BYTES: whether that piece of it is all zeros.
+    cmp -s -i "$2:0" -n "$3" -- "$1" /dev/zero
+}
+
+has_leftovers() {
+    # has_leftovers NODE BYTES: whether any of 64 pieces spread over a partition
+    # without a file system still has data. What erases a disk, macOS included,
+    # usually clears only the beginning and the end.
+    local i step
+    step=$(($2 / 65 - $2 / 65 % 4096))
+    for ((i = 1; i <= 64; i++)); do
+        if ! zeros "$1" $((i * step)) 65536; then return 0; fi
+    done
+    return 1
+}
+
+content_of() {
+    # content_of NODE: the content as libblkid reads it from the device itself,
+    # not from a cache: a type, or empty, unknown, ambiguous (several signatures)
+    # or unreadable. Without a signature it is empty if it begins with zeros;
+    # an encrypted container without a header has data from the first byte.
+    local type rc=0
+    type=$(blkid -p -o value -s TYPE -- "$1" 2>/dev/null) || rc=$?
+    case $rc in
+        0 | 2) ;;
+        8) echo ambiguous; return 0 ;;
+        *) echo unreadable; return 0 ;;
+    esac
+    if [[ -n $type ]]; then
+        printf '%s\n' "$type"
+    elif zeros "$1" 0 65536; then
+        echo empty
+    else
+        echo unknown
+    fi
+}
+
+content_allowed() {
+    # The whole list. Anything else is refused, and there is no override.
+    case $1 in
+        empty | ntfs | ext2 | ext3 | ext4 | btrfs | xfs | f2fs) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+content_name() {
+    case $1 in
+        empty) echo 'sin formato' ;;
+        unknown) echo 'datos sin identificar' ;;
+        ambiguous) echo 'varias firmas' ;;
+        unreadable) echo 'ilegible' ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+content_refusal() {
+    case $1 in
+        exfat | vfat | msdos) echo "contiene $1 (datos compartidos o arranque): nunca se sobrescribe" ;;
+        apfs | hfs | hfsplus) echo "contiene $1 (macOS): nunca se sobrescribe" ;;
+        crypto_LUKS | BitLocker) echo "contiene un volumen cifrado ($1): nunca se sobrescribe" ;;
+        LVM2_member | linux_raid_member | zfs_member) echo "forma parte de un conjunto de discos ($1): nunca se sobrescribe" ;;
+        swap | swsuspend) echo 'es una partición de intercambio (swap): nunca se sobrescribe' ;;
+        unknown) echo 'tiene datos sin firma reconocible desde el principio (¿un volumen cifrado?); si de verdad sobra, formatéala tú antes como ext4' ;;
+        ambiguous) echo 'tiene firmas de varios sistemas de archivos; si de verdad sobra, formatéala tú antes como ext4' ;;
+        unreadable) echo 'no se puede leer' ;;
+        *) echo "contiene «$1», que no está entre los contenidos que se pueden sobrescribir" ;;
+    esac
+}
+
+target_problem() {
+    # target_problem NODE: why this partition cannot be the target, or nothing.
+    local node=$1 kname=${1##*/} disk size content mounts holder fsid
+    if [[ $(blk TYPE "$node") != part ]]; then
+        echo 'no es una partición'
+        return 0
+    fi
+    disk=$(blk PKNAME "$node") || disk=''
+    if [[ -z $disk ]]; then
+        echo 'no se sabe a qué disco pertenece'
+        return 0
+    fi
+    if [[ $disk == "$BOOT_DISK" || $disk == "$ROOT_DISK" || $disk == "$ESP_DISK" ]]; then
+        echo "está en el disco del que arranca el sistema ($disk)"
+        return 0
+    fi
+    mounts=$(lsblk -dnro MOUNTPOINTS -- "$node" 2>/dev/null) || mounts=''
+    if [[ -n ${mounts//[[:space:]]/} ]]; then
+        echo "está en uso (montada en $(unescape "${mounts//$'\n'/ }" | tr '\n' ' ')); desmóntala antes"
+        return 0
+    fi
+    if fsid=$(btrfs_fsid_of "$kname") && [[ -n $fsid ]]; then
+        echo 'está en uso por un btrfs montado'
+        return 0
+    fi
+    for holder in "$SYSFS/class/block/$kname/holders"/*; do
+        if [[ -e $holder || -L $holder ]]; then
+            echo "está en uso por ${holder##*/}"
+            return 0
+        fi
+    done
+    if [[ $(blk RO "$node") != 0 ]]; then
+        echo 'es de solo lectura'
+        return 0
+    fi
+    if [[ -z $(blk PARTUUID "$node") ]]; then
+        echo 'no tiene PARTUUID'
+        return 0
+    fi
+    size=$(blk SIZE "$node") || size=0
+    content=$(content_of "$node")
+    if ! content_allowed "$content"; then
+        content_refusal "$content"
+        return 0
+    fi
+    if [[ $content == btrfs ]]; then
+        if [[ -n $STATE_STARTED && $(blk PARTUUID "$node") == "$STATE_STARTED" ]] && is_half_copy "$node"; then
+            : # Our own copy, cut half way.
+        elif [[ $(blkid -p -o value -s UUID -- "$node" 2>/dev/null) == "$ROOT_FSID" ]]; then
+            echo 'es una copia del propio sistema (el mismo UUID)'
+            return 0
+        elif [[ $(super_field num_devices "$node") != 1 ]]; then
+            echo 'forma parte de un btrfs de varios discos'
+            return 0
+        fi
+    fi
+    if ((size < ROOT_SIZE)); then
+        echo "es pequeña: mide $(human "$size") y hacen falta $(human "$ROOT_SIZE")"
+        return 0
+    fi
+}
+
+external_partitions() {
+    # Partitions on disks that have nothing to do with the running system.
+    local node type disk
+    while read -r node type; do
+        [[ $type == part ]] || continue
+        disk=$(blk PKNAME "$node") || continue
+        [[ $disk != "$BOOT_DISK" && $disk != "$ROOT_DISK" && $disk != "$ESP_DISK" ]] || continue
+        printf '%s\n' "$node"
+    done < <(lsblk -nrpo NAME,TYPE 2>/dev/null | sort -u)
+}
+
+unescape() {
+    # lsblk -r writes unusual characters as \xNN.
+    printf '%b' "$1"
+}
+
+print_disk_table() {
+    # Every partition of the disk NODE is on, with what happens to each one.
+    local node=$1 disk other type size mark fate label
+    disk=$(blk PKNAME "$node")
+    say "Disco $disk ($(human "$(blk SIZE "/dev/$disk")"), $(transport_name "$(current_transport "${node##*/}")")) $(unescape "$(blk MODEL "/dev/$disk" || true)")"
+    printf '    %s %s %s %s %s\n' "$(pad PARTICIÓN 14)" "$(pad TAMAÑO 11)" "$(pad CONTENIDO 22)" "$(pad NOMBRE 20)" 'QUÉ PASA'
+    while read -r other type; do
+        [[ $type == part ]] || continue
+        size=$(blk SIZE "$other")
+        if [[ $other == "$node" ]]; then
+            mark='>>'
+            fate='SE BORRA ENTERA'
+        else
+            mark='  '
+            fate='no se toca'
+        fi
+        label=$(unescape "$(blk PARTLABEL "$other" || true)")
+        printf ' %s %s %s %s %s %s\n' "$mark" "$(pad "${other##*/}" 14)" "$(pad "$(human "$size")" 11)" \
+            "$(pad "$(content_name "$(content_of "$other")")" 22)" "$(pad "${label:--}" 20)" "$fate"
+    done < <(lsblk -nrpo NAME,TYPE -- "/dev/$disk")
+}
+
+# ---------------------------------------------------------------------------
+# Checks
+# ---------------------------------------------------------------------------
+
+PROBLEMS=()
+
+problem() {
+    PROBLEMS+=("$*")
+}
+
+report_problems() {
+    local text
+    ((${#PROBLEMS[@]})) || return 0
+    printf '%s: no se puede seguir y no se ha cambiado nada:\n' "$PROG" >&2
+    for text in "${PROBLEMS[@]}"; do
+        printf '  - %s\n' "$text" >&2
+        log "refused: $text"
+    done
+    exit 1
+}
+
+require_root() {
+    if ((EUID != 0)); then
+        printf '%s: hace falta ser root: sudo %s\n' "$PROG" "$PROG" >&2
+        exit 1
+    fi
+}
+
+check_tools() {
+    local tool missing=''
+    if [[ $(uname -m) != aarch64 ]]; then problem "este equipo es $(uname -m), no aarch64"; fi
+    for tool in btrfs lsblk blkid findmnt findfs mkinitcpio lsinitcpio modinfo udevadm flock cmp \
+        systemd-run systemd-inhibit systemctl; do
+        if ! command -v "$tool" >/dev/null 2>&1; then missing+=" $tool"; fi
+    done
+    if [[ -n $missing ]]; then problem "faltan programas:$missing"; fi
+}
+
+read_system() {
+    ROOT_NODE=$(findmnt -nvo SOURCE / 2>/dev/null) || ROOT_NODE=''
+    ROOT_NODE=$(readlink -f -- "${ROOT_NODE:-/}") || true
+    ROOT_TYPE=$(blk TYPE "$ROOT_NODE") || ROOT_TYPE=''
+    ROOT_DISK=$(blk PKNAME "$ROOT_NODE") || ROOT_DISK=''
+    ROOT_PARTUUID=$(blk PARTUUID "$ROOT_NODE") || ROOT_PARTUUID=''
+    ROOT_SIZE=$(blk SIZE "$ROOT_NODE") || ROOT_SIZE=0
+    ROOT_FSID=$(btrfs_fsid_of "${ROOT_NODE##*/}") || ROOT_FSID=''
+    BOOT_NODE=$(findmnt -nvo SOURCE --mountpoint "$BOOT_DIR" 2>/dev/null) || BOOT_NODE=''
+    BOOT_DISK=''
+    if [[ -n $BOOT_NODE ]]; then BOOT_DISK=$(blk PKNAME "$BOOT_NODE") || BOOT_DISK=''; fi
+    ESP_DISK=$(findmnt -nvo SOURCE --mountpoint "$ESP_DIR" 2>/dev/null) || ESP_DISK=''
+    if [[ -n $ESP_DISK ]]; then ESP_DISK=$(blk PKNAME "$ESP_DISK") || ESP_DISK=''; fi
+}
+
+check_fstab() {
+    # An entry that names the old partition instead of the file system would
+    # leave the next boot waiting for a file system that is no longer there.
+    local spec dir type _rest node
+    while read -r spec dir type _rest; do
+        [[ $type == btrfs ]] || continue
+        case $spec in
+            '' | '#'* | UUID=* | LABEL=* | /dev/disk/by-uuid/* | /dev/disk/by-label/*) continue ;;
+            *=*) node=$(findfs "$spec" 2>/dev/null) || continue ;;
+            *) node=$(readlink -f -- "$spec") || continue ;;
+        esac
+        if [[ $node == "$ROOT_NODE" ]]; then
+            problem "/etc/fstab monta $dir con «${spec}», que apunta a la partición interna; cámbialo por UUID=$ROOT_FSID"
+        fi
+    done < "$FSTAB"
+}
+
+check_root_fs() {
+    local fstype root_arg
+    local -a members
+    fstype=$(findmnt -no FSTYPE / 2>/dev/null) || fstype=desconocido
+    if [[ $fstype != btrfs ]]; then
+        problem "la raíz es $fstype; esta herramienta solo mueve una raíz btrfs"
+        return 0
+    fi
+    case $ROOT_TYPE in
+        part) ;;
+        crypt)
+            problem 'la raíz está cifrada (LUKS): aurora-ssd solo admite instalaciones sin cifrar'
+            return 0
+            ;;
+        *)
+            problem "la raíz ($ROOT_NODE) no es una partición normal (tipo ${ROOT_TYPE:-desconocido})"
+            return 0
+            ;;
+    esac
+    if [[ -z $ROOT_FSID ]]; then
+        problem 'el kernel no muestra el btrfs de la raíz en /sys/fs/btrfs'
+        return 0
+    fi
+    mapfile -t members < <(btrfs_members "$ROOT_FSID")
+    if ((${#members[@]} != 1)) && [[ ${1:-} != replacing ]]; then
+        problem "la raíz btrfs usa ${#members[@]} dispositivos (${members[*]}); solo se admite uno"
+    fi
+    root_arg=$(cmdline_root)
+    if [[ ${root_arg,,} != "uuid=${ROOT_FSID,,}" ]]; then
+        problem "el arranque usa «root=${root_arg:-(nada)}» y se esperaba «root=UUID=${ROOT_FSID}»; si acabas de instalar, reinicia una vez y prueba de nuevo"
+    fi
+    check_fstab
+}
+
+check_boot_chain() {
+    # $1 = internal: the root has not moved yet, so it shares the disk with /boot.
+    local name handoff=0
+    if [[ -z $BOOT_NODE ]]; then
+        problem '/boot no es una partición aparte'
+    elif [[ $(blk TYPE "$BOOT_NODE") != part || -z $BOOT_DISK ]]; then
+        problem "/boot ($BOOT_NODE) no es una partición normal"
+    elif [[ $BOOT_NODE == "$ROOT_NODE" ]]; then
+        problem '/boot y la raíz son la misma partición'
+    elif [[ $1 == internal && $BOOT_DISK != "$ROOT_DISK" ]]; then
+        problem "/boot está en $BOOT_DISK y la raíz en ${ROOT_DISK:-otro sitio}: la raíz ya no está en el disco interno"
+    fi
+    if [[ ! -e $IMAGE_LAYOUT ]]; then
+        problem "falta $IMAGE_LAYOUT: esto no parece una instalación de Aurora"
+    fi
+    for name in aurora,efi-system-partition asahi,efi-system-partition; do
+        if [[ -s $SYSFS/firmware/devicetree/base/chosen/$name ]]; then handoff=1; fi
+    done
+    if ((!handoff)); then
+        problem 'el arranque no indica la partición EFI en el device tree (chosen/aurora,efi-system-partition): con la raíz en otro disco, el initramfs de Aurora se negaría a arrancar'
+    fi
+    if [[ $(read_kv "$ENCRYPT_STATE" phase) != declined ]]; then
+        problem "$ENCRYPT_STATE no dice «phase=declined»: solo se admiten instalaciones sin cifrar y con el primer arranque terminado"
+    fi
+}
+
+preflight() {
+    # preflight internal|any [replacing]: every check about the system itself.
+    PROBLEMS=()
+    check_tools
+    report_problems
+    read_system
+    check_root_fs "${2:-}"
+    check_boot_chain "$1"
+    report_problems
+}
+
+# ---------------------------------------------------------------------------
+# Files this script owns
+# ---------------------------------------------------------------------------
+
+write_file() {
+    # write_file PATH MODE < content: replace a file in one step and flush it.
+    local path=$1 mode=$2 tmp
+    if ((DRY_RUN)); then
+        printf '[simulación] escribiría %s:\n' "$path"
+        sed 's/^/    | /'
+        return 0
+    fi
+    mkdir -p -- "${path%/*}"
+    tmp=$(mktemp -- "$path.XXXXXX")
+    if ! { cat > "$tmp" && chmod "$mode" "$tmp" && sync "$tmp" && mv -f -- "$tmp" "$path"; }; then
+        rm -f -- "$tmp"
+        die "no se pudo escribir $path"
+    fi
+    sync "${path%/*}"
+    log "wrote $path"
+}
+
+load_config() {
+    TARGET_PARTUUID=$(read_kv "$ETC_DIR/target.conf" partuuid) || TARGET_PARTUUID=''
+    TARGET_TRANSPORT=$(read_kv "$ETC_DIR/target.conf" transport) || TARGET_TRANSPORT=''
+    PREPARED_BOOT_ID=$(read_kv "$ETC_DIR/target.conf" prepared_boot_id) || PREPARED_BOOT_ID=''
+    STATE_STAGE=$(read_kv "$STATE_DIR/state" stage) || STATE_STAGE=''
+    STATE_STARTED=$(read_kv "$STATE_DIR/state" started) || STATE_STARTED=''
+    STATE_SOURCE=$(read_kv "$STATE_DIR/state" source) || STATE_SOURCE=''
+    if [[ -n $TARGET_PARTUUID && ! $TARGET_PARTUUID =~ ^[0-9a-fA-F-]+$ ]]; then
+        die "$ETC_DIR/target.conf está dañado; repite «$PROG prepare»"
+    fi
+}
+
+save_state() {
+    # save_state STAGE: `started` is the partition whose content was confirmed
+    # for deletion, `source` the partition the root lived on before.
+    STATE_STAGE=$1
+    write_file "$STATE_DIR/state" 600 <<EOF
+format=1
+stage=$STATE_STAGE
+started=$STATE_STARTED
+source=$STATE_SOURCE
+EOF
+}
+
+probe_script() {
+    # probe_script SOURCE: the early probe with the chosen partition filled in.
+    # SOURCE is the partition the root is about to leave, or empty when it left.
+    cat <<EOF
+#!/bin/sh
+# Installed by $PROG. It runs in the initramfs before the root is mounted,
+# waits up to $PROBE_SECONDS s for the partition chosen with "$PROG prepare" and
+# records whether, when and over which bus it appeared. If a power cut stopped
+# the copy half way, it makes the root mountable again. It never stops the boot.
+partuuid='$TARGET_PARTUUID'
+source_partuuid='$1'
+fsid='$ROOT_FSID'
+limit=$PROBE_SECONDS
+EOF
+    declare -f transport_of
+    cat <<'EOF'
+uptime_now() {
+    read -r up _ < /proc/uptime
+    echo "$up"
+}
+notice() {
+    printf '\n%s\n' "$1" > /dev/console
+    if command -v plymouth; then plymouth display-message --text="$1"; fi
+}
+wait_for() {
+    # wait_for LINK: until it exists or the time is up, counted from the start.
+    while [ ! -e "$1" ]; do
+        now=$(uptime_now)
+        waited=$((${now%.*} - ${begin%.*}))
+        [ "$waited" -lt "$limit" ] || return 1
+        if [ "$1" = "$link" ] && [ "$told" = 0 ] && [ "$waited" -ge 8 ]; then
+            told=1
+            notice 'aurora-ssd: esperando al SSD externo; conéctalo si no lo está.' >/dev/null 2>&1
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+}
+
+# A power cut during the copy leaves two partitions with the UUID of the root,
+# and the kernel can mount neither: the copy needs both, but recent kernels do
+# not register them before mounting, because the superblock counts one device.
+# Only one of them is the whole root: the source until the copy ends, and the
+# target once it has the device ID of the source instead of 0. That one is
+# mounted alone, "degraded", to cancel the copy, and the other one loses its
+# signature. Both superblocks are checked before writing; in doubt, nothing is
+# written. A copy that was cut cannot go on: it has to start again.
+
+read_super() {
+    # sb_*: the btrfs superblock of a partition, even one without its magic.
+    sb_fsid='' sb_devid='' sb_generation=0 sb_magic=other sb_csum=bad
+    btrfs inspect-internal dump-super -F "$1" > "$run/super" 2>/dev/null
+    while read -r key value rest; do
+        case $key in
+            fsid) sb_fsid=$value ;;
+            dev_item.devid) sb_devid=$value ;;
+            generation) sb_generation=$value ;;
+            magic)
+                case $value in
+                    _BHRfS_M) sb_magic=ok ;;
+                    ........) sb_magic=gone ;;
+                esac
+                ;;
+            csum) if [ "$rest" = '[match]' ]; then sb_csum=ok; fi ;;
+        esac
+    done < "$run/super"
+}
+# The signature: 8 bytes of the superblock, which is 64 KiB into the partition.
+set_magic() {
+    printf _BHRfS_M | dd of="$1" bs=1 seek=65600 conv=notrunc,fsync 2>/dev/null
+}
+clear_magic() {
+    dd if=/dev/zero of="$1" bs=1 seek=65600 count=8 conv=notrunc,fsync 2>/dev/null
+}
+copy_pending() {
+    # Whether the root on this partition remembers a copy that has not ended.
+    btrfs inspect-internal dump-tree -t dev "$1" > "$run/tree" 2>/dev/null
+    item=0
+    while read -r line; do
+        case $line in
+            *' DEV_REPLACE '*) item=1 ;;
+            'item '*) if [ "$item" = 1 ]; then return 1; fi ;;
+            'state STARTED'* | 'state SUSPENDED'*) if [ "$item" = 1 ]; then return 0; fi ;;
+        esac
+    done < "$run/tree"
+    return 1
+}
+cancel_copy() {
+    # cancel_copy NODE RESULT: make the root on NODE forget the copy.
+    mkdir -p "$run/root"
+    if ! mount -t btrfs -o degraded "$1" "$run/root"; then
+        recovered=failed
+        return 1
+    fi
+    if btrfs replace cancel "$run/root"; then recovered=$2; else recovered=failed; fi
+    umount "$run/root"
+    [ "$recovered" != failed ]
+}
+recover() {
+    [ -n "$source_partuuid" ] || return 0
+    source=/dev/disk/by-partuuid/$source_partuuid
+    wait_for "$source" || return 0
+    target_is=nothing target_generation=0
+    if [ "$seen" = 1 ]; then
+        read_super "$link"
+        if [ "$sb_fsid" = "$fsid" ] && [ "$sb_magic" = ok ] && [ "$sb_csum" = ok ]; then
+            if [ "$sb_devid" = 0 ]; then target_is=half; else target_is=root; fi
+            target_generation=$sb_generation
+        fi
+    fi
+    read_super "$source"
+    [ "$sb_fsid" = "$fsid" ] && [ "$sb_devid" != 0 ] || return 0
+
+    if [ "$target_is" = root ]; then
+        # The copy ended. The kernel took the signature of the source away, but
+        # without making its disk keep that.
+        [ "$sb_magic" = gone ] || [ "$target_generation" -ge "$sb_generation" ] || return 0
+        if copy_pending "$link"; then cancel_copy "$link" completed || return 0; fi
+        if [ "$sb_magic" = ok ]; then
+            clear_magic "$source"
+            if [ "$recovered" = none ]; then recovered=retired; fi
+        fi
+        return 0
+    fi
+
+    if [ "$sb_magic" = gone ]; then
+        # Either the root has moved and its disk is not here, or the cut came
+        # between taking the signature away and the commit that ends the copy.
+        [ "$target_is" = half ] || return 0
+        set_magic "$source"
+        read_super "$source"
+        if [ "$sb_csum" != ok ]; then
+            clear_magic "$source"
+            recovered=failed
+            return 0
+        fi
+        recovered=restored
+    fi
+    [ "$sb_magic" = ok ] && [ "$sb_csum" = ok ] || return 0
+    if copy_pending "$source"; then cancel_copy "$source" canceled || return 0; fi
+    if [ "$target_is" = half ]; then
+        clear_magic "$link"
+        if [ "$recovered" = none ]; then recovered=cleaned; fi
+    fi
+}
+
+run=/run/aurora-ssd
+link=/dev/disk/by-partuuid/$partuuid
+mkdir -p "$run"
+begin=$(uptime_now)
+seen=0 device='' transport=none told=0 waited=0 recovered=none
+if wait_for "$link"; then
+    seen=1
+    device=$(readlink -f "$link")
+    device=${device##*/}
+    transport=$(transport_of "$(readlink -f "/sys/class/block/$device")")
+fi
+seen_at=$(uptime_now)
+recover
+if [ "$recovered" != none ]; then
+    # Every link in /dev/disk has to name the partition that is the root now.
+    if [ "$seen" = 1 ]; then set -- "$(readlink -f "$link")"; fi
+    udevadm trigger --action=change --settle "$(readlink -f "$source")" "$@"
+    case $recovered in
+        canceled | restored) notice 'aurora-ssd: la copia al SSD se cortó a medias; Linux arranca desde el disco interno.' >/dev/null 2>&1 ;;
+    esac
+fi
+rm -f "$run/super" "$run/tree"
+read -r boot_id < /proc/sys/kernel/random/boot_id
+{
+    echo format=1
+    echo "seen=$seen"
+    echo "partuuid=$partuuid"
+    echo "transport=$transport"
+    echo "device=$device"
+    echo "uptime=$seen_at"
+    echo "waited=$waited"
+    echo "recovered=$recovered"
+    echo "boot_id=$boot_id"
+} > "$run/early.new"
+mv -f "$run/early.new" "$run/early"
+echo "aurora-ssd: seen=$seen transport=$transport uptime=$seen_at recovered=$recovered"
+exit 0
+EOF
+}
+
+probe_unit() {
+    # sysroot.mount waits for the probe, which may have to undo half a copy.
+    cat <<EOF
+# Installed by $PROG; it only runs in the initramfs.
+[Unit]
+Description=Wait for the external disk chosen with $PROG
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+After=systemd-udevd.service
+Before=sysroot.mount initrd-root-fs.target initrd-cleanup.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/lib/aurora-ssd/early-probe
+TimeoutStartSec=$((PROBE_SECONDS + 300))
+EOF
+}
+
+hook_script() {
+    cat <<EOF
+#!/bin/bash
+# mkinitcpio install hook, written by $PROG ("$PROG unprepare" removes it).
+# It adds the early probe and the drivers a USB or USB4 disk may need. The
+# optional modules are here and not in MODULES because mkinitcpio's systemd
+# hook copies MODULES to modules-load.d as is, "?" suffix included.
+build() {
+    local module dir=$ETC_DIR
+    for module in ${OPTIONAL_MODULES[*]}; do
+        add_module "\$module?"
+    done
+    if [[ ! -r \$dir/early-probe || ! -r \$dir/aurora-ssd-early.service ]]; then
+        warning '$PROG: %s is incomplete; the early probe is left out' "\$dir"
+        return 0
+    fi
+    map add_binary sh btrfs dd mkdir mount mv readlink rm sleep udevadm umount
+    add_file "\$dir/early-probe" /usr/lib/aurora-ssd/early-probe 755
+    add_file "\$dir/aurora-ssd-early.service" /usr/lib/systemd/system/aurora-ssd-early.service 644
+    add_symlink /usr/lib/systemd/system/initrd.target.wants/aurora-ssd-early.service ../aurora-ssd-early.service
+    if [[ -r \$dir/71-aurora-ssd-thunderbolt.rules ]]; then
+        add_file "\$dir/71-aurora-ssd-thunderbolt.rules" /usr/lib/udev/rules.d/71-aurora-ssd-thunderbolt.rules 644
+    fi
+}
+help() {
+    echo 'Wait for the external disk chosen with $PROG and record how it arrived.'
+}
+EOF
+}
+
+dropin_conf() {
+    # dropin_conf MODULE...: only modules that exist, because of modules-load.d.
+    cat <<EOF
+# Written by "$PROG prepare"; "$PROG unprepare" removes it.
+# The drivers found on the way to the external disk, and the early probe.
+MODULES+=($*)
+HOOKS+=($PROG)
+EOF
+}
+
+target_conf() {
+    cat <<EOF
+format=1
+partuuid=$TARGET_PARTUUID
+transport=$TARGET_TRANSPORT
+prepared_boot_id=$PREPARED_BOOT_ID
+EOF
+}
+
+write_configuration() {
+    # Everything `prepare` leaves in /etc, for TARGET_PARTUUID and the modules given.
+    local rules=''
+    target_conf | write_file "$ETC_DIR/target.conf" 644
+    probe_script "$ROOT_PARTUUID" | write_file "$ETC_DIR/early-probe" 755
+    probe_unit | write_file "$ETC_DIR/aurora-ssd-early.service" 644
+    if [[ $TARGET_TRANSPORT == nvme ]]; then rules=$(thunderbolt_rules); fi
+    if [[ -n $rules ]]; then
+        say 'El SSD llega por Thunderbolt/USB4: se autorizará también en el initramfs.'
+        write_file "$ETC_DIR/71-aurora-ssd-thunderbolt.rules" 600 <<< "$rules"
+    else
+        run rm -f -- "$ETC_DIR/71-aurora-ssd-thunderbolt.rules"
+    fi
+    hook_script | write_file "$HOOK" 644
+    dropin_conf "$@" | write_file "$DROPIN" 644
+}
+
+remove_configuration() {
+    run rm -f -- "$DROPIN" "$HOOK"
+    run rm -rf -- "$ETC_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# The initramfs
+# ---------------------------------------------------------------------------
+
+initramfs_images() {
+    local file name
+    for file in "$MODULES_DIR"/*/pkgbase; do
+        [[ -r $file ]] || continue
+        read -r name < "$file" || true
+        if [[ -n $name && -e $BOOT_DIR/initramfs-$name.img ]]; then printf '%s\n' "$BOOT_DIR/initramfs-$name.img"; fi
+    done | sort -u
+}
+
+boot_copy_failures() {
+    # Images that start through Aurora's Limine boot copies on the EFI
+    # partition. Aurora's own read-only checker says whether they are current.
+    [[ -e $ESP_DIR/Aurora/limine/state ]] && command -v aurora-limine-check >/dev/null 2>&1 || return 0
+    aurora-limine-check 2>/dev/null | grep '^FAIL' || true
+}
+
+check_images() {
+    # check_images with|without: every initramfs carries the probe, or none does.
+    local image listing images
+    images=$(initramfs_images)
+    if [[ -z $images ]]; then
+        log 'no initramfs image found'
+        return 1
+    fi
+    while IFS= read -r image; do
+        listing=$(lsinitcpio "$image" 2>/dev/null) || return 1
+        if [[ $listing == *usr/lib/aurora-ssd/early-probe* ]]; then
+            [[ $1 == with ]] || { log "$image still has the probe"; return 1; }
+        else
+            [[ $1 == without ]] || { log "$image lacks the probe"; return 1; }
+        fi
+    done <<< "$images"
+}
+
+backup_images() {
+    local image
+    rm -rf -- "$STATE_DIR/boot-backup"
+    mkdir -p -- "$STATE_DIR/boot-backup"
+    while IFS= read -r image; do
+        [[ -n $image ]] || continue
+        cp -p -- "$image" "$STATE_DIR/boot-backup/" || return 1
+    done < <(initramfs_images)
+    sync -f "$STATE_DIR/boot-backup"
+}
+
+restore_images() {
+    # Put the last good images back and refresh the copies the boot loader uses.
+    local image kernel hook=/usr/lib/initcpio/post/95-aurora-limine
+    for image in "$STATE_DIR"/boot-backup/*.img; do
+        [[ -e $image ]] || continue
+        cp -p -- "$image" "$BOOT_DIR/" || return 1
+        kernel=${image##*/initramfs-}
+        kernel=$BOOT_DIR/vmlinuz-${kernel%.img}
+        if [[ -x $hook ]]; then "$hook" "$kernel" "$BOOT_DIR/${image##*/}" >> "$LOG_FILE" 2>&1 || return 1; fi
+    done
+    sync -f "$BOOT_DIR"
+}
+
+build_images() {
+    # build_images with|without: mkinitcpio -P, then look at what it built.
+    local rc=0 lock before after
+    before=$(boot_copy_failures)
+    exec {lock}> "$INITRD_LOCK"
+    flock -w 300 "$lock" || { exec {lock}>&-; log 'another initramfs build is running'; return 1; }
+    log 'run: mkinitcpio -P'
+    mkinitcpio -P >> "$LOG_FILE" 2>&1 || rc=$?
+    exec {lock}>&-
+    if ((rc)); then
+        log "mkinitcpio -P failed: $rc"
+        return 1
+    fi
+    check_images "$1" || return 1
+    after=$(boot_copy_failures)
+    if [[ -n $after ]]; then
+        log "aurora-limine-check: $after"
+        [[ $after == "$before" ]] || return 1
+        warn 'aurora-limine-check ya encontraba fallos antes de este cambio:' "$after"
+    fi
+    sync -f "$BOOT_DIR"
+}
+
+rebuild_initramfs() {
+    # rebuild_initramfs with|without: rebuild with the current images kept
+    # aside. mkinitcpio leaves an incomplete image behind when it fails, so on
+    # failure they go back, and the caller decides what else to undo.
+    say 'Regenerando el initramfs (mkinitcpio -P)...'
+    if ((DRY_RUN)); then
+        run mkinitcpio -P
+        return 0
+    fi
+    backup_images || { log 'could not back the initramfs up'; return 1; }
+    if build_images "$1"; then
+        rm -rf -- "$STATE_DIR/boot-backup"
+        return 0
+    fi
+    if restore_images; then
+        log 'restored the previous initramfs images'
+    else
+        warn "no se pudo reponer el initramfs anterior; hay una copia en $STATE_DIR/boot-backup." \
+            'No reinicies sin haber conseguido antes que «mkinitcpio -P» termine bien.'
+    fi
+    return 1
+}
+
+show_build_errors() {
+    # The last errors of the build, for the user.
+    grep -E '==> ERROR|^error|cannot|No space' "$LOG_FILE" 2>/dev/null | tail -n 5 | sed 's/^/    /' >&2 || true
+}
+
+# ---------------------------------------------------------------------------
+# Stages
+# ---------------------------------------------------------------------------
+
+detect_stage() {
+    # none, prepared, replacing, finishing (the root is on the target, the
+    # last steps are missing), migrated, or moved (an external root this
+    # script knows nothing about). The kernel's word goes before the state file.
+    if [[ -n $ROOT_FSID ]] && replace_running; then
+        echo replacing
+    elif [[ -n $TARGET_PARTUUID && $ROOT_PARTUUID == "$TARGET_PARTUUID" ]]; then
+        if [[ $STATE_STAGE == migrated ]]; then echo migrated; else echo finishing; fi
+    elif [[ -n $BOOT_DISK && -n $ROOT_DISK && $BOOT_DISK != "$ROOT_DISK" ]]; then
+        echo moved
+    elif [[ -n $TARGET_PARTUUID ]]; then
+        echo prepared
+    else
+        echo none
+    fi
+}
+
+early_problem() {
+    # early_problem NODE: why this boot does not prove that the initramfs sees
+    # the disk the way the system does now, or nothing.
+    local file=$RUN_DIR/early now seen
+    if [[ ! -r $file || $(read_kv "$file" boot_id) != "$(boot_id)" ]]; then
+        if [[ $PREPARED_BOOT_ID == "$(boot_id)" ]]; then
+            echo 'todavía no has reiniciado desde «prepare»: reinicia con el SSD conectado'
+        else
+            echo "este arranque no pasó por la sonda de aurora-ssd: repite «$PROG prepare» y reinicia"
+        fi
+        return 0
+    fi
+    if [[ $(read_kv "$file" partuuid) != "$TARGET_PARTUUID" ]]; then
+        echo 'la sonda de este arranque buscaba otra partición: reinicia con el SSD conectado'
+        return 0
+    fi
+    seen=$(read_kv "$file" seen) || seen=0
+    if [[ $seen != 1 ]]; then
+        echo "el SSD no apareció durante el arranque (se esperó $(read_kv "$file" waited || echo "$PROBE_SECONDS") s): si moviera la raíz ahora, el sistema no arrancaría. Conéctalo antes de encender, prueba otro puerto o cable y reinicia"
+        return 0
+    fi
+    now=$(current_transport "${1##*/}")
+    if [[ $(read_kv "$file" transport) != "$now" ]]; then
+        echo "durante el arranque el SSD llegó por $(transport_name "$(read_kv "$file" transport)") y ahora está por $(transport_name "$now"): cambiaría de sitio con la raíz montada. Déjalo como está ahora, repite «$PROG prepare» y reinicia"
+        return 0
+    fi
+}
+
+need_target() {
+    # Print the node of the configured target, or explain and stop.
+    local node rc=0
+    node=$(node_of_partuuid "$TARGET_PARTUUID") || rc=$?
+    case $rc in
+        0) printf '%s\n' "$node" ;;
+        2) die 'hay dos particiones con el mismo PARTUUID (¿un disco clonado?): desconecta una' ;;
+        *) die 'no encuentro la partición elegida: conecta el SSD y vuelve a probar' ;;
+    esac
+}
+
+choose_target() {
+    # Ask for one of the external partitions. The menu goes to stderr, the choice to stdout.
+    local node reason answer i
+    local -a good=()
+    {
+        say 'Particiones en discos externos:' ''
+        while IFS= read -r node; do
+            reason=$(target_problem "$node")
+            if [[ -z $reason ]]; then
+                good+=("$node")
+                printf '  %2d) %s %s %s\n' "${#good[@]}" "$(pad "${node##*/}" 12)" "$(pad "$(human "$(blk SIZE "$node")")" 11)" \
+                    "$(content_name "$(content_of "$node")") $(unescape "$(blk PARTLABEL "$node" || true)")"
+            else
+                printf '   -) %s %s NO: %s\n' "$(pad "${node##*/}" 12)" "$(pad "$(human "$(blk SIZE "$node")")" 11)" "$reason"
+            fi
+        done < <(external_partitions)
+        say
+    } >&2
+    if ((${#good[@]} == 0)); then
+        die 'no hay ninguna partición externa que sirva' \
+            "Hace falta una partición de al menos $(human "$ROOT_SIZE") en el SSD, sin formato o con ntfs, ext4, btrfs, xfs o f2fs." \
+            'Créala tú en el espacio libre; aurora-ssd no modifica la tabla de particiones.'
+    fi
+    if [[ ! -t 0 ]]; then
+        die 'indica la partición con «prepare --target /dev/XXX»'
+    fi
+    read -r -p 'Número de la partición (Intro para salir): ' answer || answer=''
+    if [[ -z $answer ]]; then die 'no se ha elegido ninguna partición; no se ha cambiado nada'; fi
+    if [[ $answer =~ ^[0-9]{1,3}$ ]]; then
+        i=$((10#$answer))
+        if ((i >= 1 && i <= ${#good[@]})); then
+            printf '%s\n' "${good[i - 1]}"
+            return 0
+        fi
+    fi
+    die "«${answer}» no es una de las opciones"
+}
+
+cmd_prepare() {
+    local target=${1:-} stage reason modules old_started
+    load_config
+    preflight internal
+    stage=$(detect_stage)
+    if [[ $stage == replacing ]]; then die "hay una copia en marcha; sigue con «$PROG migrate»"; fi
+    if [[ -n $target ]]; then
+        target=$(readlink -f -- "$target") || true
+        if [[ ! -b $target ]]; then die "$1 no es un dispositivo de bloques"; fi
+        reason=$(target_problem "$target")
+        if [[ -n $reason ]]; then
+            log "refused target ${target##*/}: $reason"
+            die "${target##*/} no puede ser el destino: $reason" 'No se ha cambiado nada.'
+        fi
+    else
+        target=$(choose_target)
+    fi
+    TARGET_PARTUUID=$(blk PARTUUID "$target")
+    if [[ $(node_of_partuuid "$TARGET_PARTUUID" || true) != "$target" ]]; then
+        die 'hay dos particiones con el mismo PARTUUID (¿un disco clonado?): desconecta una' 'No se ha cambiado nada.'
+    fi
+    TARGET_TRANSPORT=$(current_transport "${target##*/}")
+    PREPARED_BOOT_ID=$(boot_id)
+    say
+    print_disk_table "$target"
+    say '' 'Ahora solo se prepara el arranque. Nada de ese disco cambia hasta «migrate».' ''
+    warn_thunderbolt "$TARGET_TRANSPORT"
+    modules=$(path_modules "${target##*/}" | loadable_modules | sort | tr '\n' ' ')
+    modules=${modules% }
+    say "Controladores en el camino al disco: ${modules:-(todos van dentro del kernel)}"
+    if [[ $STATE_STARTED != "$TARGET_PARTUUID" ]]; then clear_half_copy; fi
+    log "prepare: target ${target##*/} partuuid=$TARGET_PARTUUID transport=$TARGET_TRANSPORT modules: $modules"
+    INTERRUPTED=0
+    trap 'INTERRUPTED=1' INT TERM
+    # shellcheck disable=SC2086 # module names, one argument each
+    write_configuration $modules
+    if ((INTERRUPTED)) || ! rebuild_initramfs with || ((INTERRUPTED)); then
+        say 'No ha salido bien: se deshacen los cambios.' >&2
+        show_build_errors
+        remove_configuration
+        rebuild_initramfs without || true
+        trap - INT TERM
+        die 'no se pudo preparar el arranque; el sistema queda como estaba' "Detalles en $LOG_FILE"
+    fi
+    trap - INT TERM
+    old_started=$STATE_STARTED
+    if [[ $old_started != "$TARGET_PARTUUID" ]]; then STATE_STARTED=''; fi
+    save_state prepared
+    if ((DRY_RUN)); then
+        say '' 'Fin de la simulación: no se ha cambiado nada.'
+        return 0
+    fi
+    say '' 'Preparado. Ahora:' \
+        '  1. Reinicia con el SSD conectado en el mismo puerto.' \
+        "  2. Vuelve a ejecutar: sudo $PROG" ''
+}
+
+cmd_unprepare() {
+    local stage
+    load_config
+    preflight any
+    stage=$(detect_stage)
+    case $stage in
+        replacing) die 'hay una copia en marcha: termínala o cancélala con «migrate» antes' ;;
+        finishing | migrated | moved)
+            die 'la raíz ya está en el SSD: «unprepare» quitaría del initramfs lo que hace falta para arrancar' ;;
+    esac
+    if [[ ! -e $DROPIN && ! -e $HOOK && ! -e $ETC_DIR ]]; then
+        say 'No hay nada que deshacer.'
+        return 0
+    fi
+    clear_half_copy
+    remove_configuration
+    if ! rebuild_initramfs without; then
+        show_build_errors
+        die 'no se pudo regenerar el initramfs; se ha dejado el anterior, que sigue arrancando' "Detalles en $LOG_FILE"
+    fi
+    run rm -f -- "$STATE_DIR/state"
+    if ((DRY_RUN)); then
+        say '' 'Fin de la simulación: no se ha cambiado nada.'
+        return 0
+    fi
+    say 'Hecho: el arranque vuelve a estar como antes de «prepare». El SSD no se ha tocado.'
+}
+
+confirm_erase() {
+    # The exact words, typed by a person. The variable is for the VM tests.
+    local expected="BORRAR ${1##*/}" answer=''
+    if [[ -n ${AURORA_SSD_TEST_CONFIRM-} ]]; then
+        answer=$AURORA_SSD_TEST_CONFIRM
+    elif [[ -t 0 ]]; then
+        read -r -p "Para continuar escribe exactamente «${expected}»: " answer || answer=''
+    else
+        die 'hace falta una terminal para confirmar el borrado' 'No se ha cambiado nada.'
+    fi
+    [[ $answer == "$expected" ]]
+}
+
+start_replace() {
+    # start_replace DEVID NODE: the copy runs in a unit of its own. The kernel
+    # cancels a replace when the process that asked for it gets a signal, so
+    # neither Ctrl-C nor closing the terminal or the session may reach it.
+    systemctl reset-failed "$REPLACE_UNIT.service" 2>/dev/null || true
+    log "run: btrfs replace start -B -K -f $1 $2 / (unit $REPLACE_UNIT)"
+    # -K: no whole-partition TRIM first; USB bridges are known to choke on it.
+    systemd-run --quiet --unit="$REPLACE_UNIT" --description='aurora-ssd: btrfs replace' --property=Type=exec \
+        -- systemd-inhibit --what=sleep:shutdown:idle:handle-lid-switch --who="$PROG" \
+        --why='Se está moviendo el sistema al SSD externo' --mode=block \
+        btrfs replace start -B -K -f "$1" "$2" /
+}
+
+interrupted_menu() {
+    # Ctrl-C while the copy runs. Returns 0 to keep watching.
+    local answer
+    say ''
+    if [[ ! -t 0 ]]; then
+        say "La copia sigue en segundo plano. Para terminar después: sudo $PROG migrate"
+        exit 130
+    fi
+    say 'La copia sigue en marcha. ¿Qué quieres hacer?' \
+        '  s) seguir mirando' \
+        '  f) dejarla en segundo plano y salir' \
+        '  c) cancelarla: el sistema se queda en el disco interno'
+    read -r -p 'Opción [s]: ' answer || answer=f
+    case ${answer,,} in
+        f)
+            say "Sigue en segundo plano. No apagues ni desconectes el SSD. Para terminar: sudo $PROG migrate"
+            exit 130
+            ;;
+        c) cancel_replace 'cancelada por el usuario' ;;
+        *) return 0 ;;
+    esac
+}
+
+cancel_replace() {
+    log "cancel: $1"
+    say 'Cancelando la copia...'
+    btrfs replace cancel / >/dev/null 2>&1 || true
+    save_state prepared
+    die "copia cancelada: $1" 'El sistema sigue entero en el disco interno.' \
+        "La partición del SSD ha quedado a medias. Para volver a empezar: sudo $PROG migrate"
+}
+
+watch_replace() {
+    # Follow the copy until the kernel says it is over. Returns 1 when it did
+    # not finish. The unit is gone as soon as it ends well, so its exit code is
+    # of no use.
+    local line last='' text started=0
+    say 'El porcentaje es la posición en el disco: si hay espacio libre, acaba antes del 100 %.'
+    trap 'INTERRUPTED=1' INT
+    INTERRUPTED=0
+    while :; do
+        if ((INTERRUPTED)); then
+            INTERRUPTED=0
+            interrupted_menu
+        fi
+        line=$(replace_status)
+        if [[ $line =~ ([0-9.]+)%\ done,\ ([0-9]+)\ write\ errs,\ ([0-9]+)\ uncorr ]]; then
+            started=1
+            if ((BASH_REMATCH[2] > 0)); then
+                [[ -t 1 ]] && say ''
+                cancel_replace "el SSD ha dado ${BASH_REMATCH[2]} errores de escritura"
+            fi
+            if ((BASH_REMATCH[3] > 0)); then
+                [[ -t 1 ]] && say ''
+                cancel_replace "el disco interno tiene ${BASH_REMATCH[3]} bloques que no se pueden leer; busca los archivos dañados con «btrfs scrub start -B /» y el registro del kernel"
+            fi
+            text=${BASH_REMATCH[1]/./,}
+            if [[ -t 1 ]]; then
+                printf '\r  Copiado: %s %% ' "$text"
+            elif [[ ${text%%,*} != "$last" ]]; then
+                last=${text%%,*}
+                printf '  Copiado: %s %%\n' "$text"
+            fi
+        elif ! replace_running; then
+            if systemctl -q is-active "$REPLACE_UNIT.service" && ((!started)); then
+                : # Started, but the kernel does not show it yet.
+            else
+                break
+            fi
+        fi
+        sleep 1 || true
+    done
+    trap - INT
+    [[ -t 1 ]] && printf '\r%30s\r' ''
+    line=$(replace_status)
+    log "replace status: $line"
+    [[ $line == *'finished on'* ]]
+}
+
+root_is_only_on() {
+    # root_is_only_on NODE: the mounted root uses this partition and nothing else.
+    local -a members
+    mapfile -t members < <(btrfs_members "$ROOT_FSID")
+    [[ ${#members[@]} == 1 && ${members[0]} == "${1##*/}" && $(findmnt -nvo SOURCE /) == "$1" ]]
+}
+
+finish_migration() {
+    # The root is on NODE: use the whole partition, check, refresh the initramfs.
+    local node=$1 devid old=''
+    local -a devids
+    if ! root_is_only_on "$node"; then
+        die 'la raíz no está solo en el SSD; no se sigue' "Mira «btrfs filesystem show /» y $LOG_FILE"
+    fi
+    mapfile -t devids < <(btrfs_devids "$ROOT_FSID")
+    if ((${#devids[@]} != 1)); then die 'no se pudo leer el identificador del disco en el btrfs'; fi
+    devid=${devids[0]}
+    if [[ -n $STATE_SOURCE ]]; then old=$(node_of_partuuid "$STATE_SOURCE") || old=''; fi
+    # The kernel cleared the signature of the old partition, but it only told the
+    # new disk to flush its cache: the old one has to keep that as well.
+    if [[ -n $old ]]; then sync "$old" || true; fi
+    say 'Ampliando el sistema de archivos a toda la partición...'
+    if ! run btrfs filesystem resize "$devid:max" / >/dev/null; then
+        warn "no se pudo ampliar; la raíz funciona igual. Inténtalo luego: btrfs filesystem resize $devid:max /"
+    fi
+    # It did that behind udev's back, too.
+    udevadm trigger --action=change --settle -- ${old:+"$old"} "$node" 2>/dev/null || true
+    if [[ $(readlink -f "/dev/disk/by-uuid/$ROOT_FSID") != "$node" ]]; then
+        warn "el UUID de la raíz no apunta a ${node##*/} en /dev/disk/by-uuid; compruébalo antes de reiniciar"
+    fi
+    if ! btrfs device stats --check / >> "$LOG_FILE" 2>&1; then
+        warn 'btrfs ha contado errores en el SSD:' "$(btrfs device stats / | grep -v ' 0$' || true)" \
+            'Haz una copia de lo importante y revisa el disco, el cable y el puerto.'
+    fi
+    # From now on the probe only looks: there is no half copy left to undo.
+    probe_script '' | write_file "$ETC_DIR/early-probe" 755
+    if ! rebuild_initramfs with; then
+        show_build_errors
+        warn 'no se pudo regenerar el initramfs. Se ha dejado el de «prepare», que ya arrancó viendo este disco.' \
+            "Detalles en $LOG_FILE"
+    fi
+    save_state migrated
+    log "migrated: root on ${node##*/}"
+    say '' "Hecho: el sistema vive ahora en ${node##*/} ($(human "$(blk SIZE "$node")"), $(transport_name "$(current_transport "${node##*/}")"))."
+    if [[ -n $old ]]; then
+        say "La partición interna ${old##*/} ($(human "$(blk SIZE "$old")")) queda libre. aurora-ssd no la toca; btrfs le" \
+            'ha quitado la firma, así que ya no sirve para volver atrás.'
+    fi
+    say 'El arranque sigue en el disco interno: enciende siempre con el SSD conectado. Sin él, Linux se' \
+        'queda esperando al disco; macOS arranca igual.' '' \
+        "Siguiente paso: reinicia y, para los juegos, sudo $PROG gaming" ''
+}
+
+resume_replace() {
+    # A copy is running already: it was left in the background.
+    local node found=0 member
+    node=$(need_target)
+    while IFS= read -r member; do
+        if [[ $member == "${node##*/}" ]]; then found=1; fi
+    done < <(btrfs_members "$ROOT_FSID")
+    if [[ -z $TARGET_PARTUUID || $STATE_STARTED != "$TARGET_PARTUUID" ]] || ((!found)); then
+        die 'hay un «btrfs replace» en marcha que no empezó aurora-ssd; espera a que acabe'
+    fi
+    say "Hay una copia en marcha hacia ${node##*/}: se sigue hasta el final." ''
+    log 'resuming'
+    if ((DRY_RUN)); then
+        say "[simulación] esperaría a que acabe la copia y remataría la migración a ${node##*/}"
+        return 0
+    fi
+    if ! watch_replace; then
+        save_state prepared
+        die 'la copia no terminó; el sistema sigue entero en el disco interno' "$(replace_status)" \
+            "Vuelve a intentarlo con: sudo $PROG migrate"
+    fi
+    finish_migration "$node"
+}
+
+cmd_migrate() {
+    local stage node reason devid used
+    local -a devids
+    load_config
+    PROBLEMS=()
+    check_tools
+    report_problems
+    read_system
+    stage=$(detect_stage)
+    case $stage in
+        none) die "primero hay que preparar el arranque: sudo $PROG prepare" 'No se ha cambiado nada.' ;;
+        migrated)
+            say "La raíz ya está en ${ROOT_NODE##*/}. No hay nada que migrar."
+            return 0
+            ;;
+        moved) die 'la raíz ya está fuera del disco interno, y no la movió esta instalación de aurora-ssd' ;;
+        replacing)
+            preflight any replacing
+            resume_replace
+            return 0
+            ;;
+        finishing)
+            preflight any
+            say 'La copia ya había terminado: faltan los últimos pasos.'
+            if ((DRY_RUN)); then
+                say '[simulación] ampliaría el sistema de archivos y regeneraría el initramfs'
+                return 0
+            fi
+            node=$(need_target)
+            finish_migration "$node"
+            return 0
+            ;;
+    esac
+
+    preflight internal
+    node=$(need_target)
+    PROBLEMS=()
+    reason=$(target_problem "$node")
+    if [[ -n $reason ]]; then problem "${node##*/} no puede ser el destino: $reason"; fi
+    reason=$(early_problem "$node")
+    if [[ -n $reason ]]; then problem "$reason"; fi
+    if [[ $(replace_status) == *'suspended on'* ]]; then
+        problem 'hay un «btrfs replace» suspendido: cancélalo con «btrfs replace cancel /»'
+    fi
+    { read -r used < "$SYSFS/fs/btrfs/$ROOT_FSID/exclusive_operation"; } 2>/dev/null || used=none
+    if [[ $used != none ]]; then problem "btrfs está ocupado con otra operación ($used): espera a que acabe"; fi
+    if active_swapfile; then problem 'hay un archivo de intercambio activo en la raíz: desactívalo antes con «swapoff -a»'; fi
+    mapfile -t devids < <(btrfs_devids "$ROOT_FSID")
+    if ((${#devids[@]} != 1)); then problem 'no se pudo leer el identificador del disco en el btrfs'; fi
+    report_problems
+    devid=${devids[0]}
+
+    if [[ $(content_of "$node") == empty ]] && has_leftovers "$node" "$(blk SIZE "$node")"; then
+        warn "${node##*/} no tiene formato, pero conserva restos de datos anteriores. También se borran."
+    fi
+    if [[ $STATE_STAGE == replacing ]]; then
+        say 'La copia anterior se cortó a medias. No se ha perdido nada: el sistema siguió entero en el disco' \
+            'interno. La copia tiene que empezar de nuevo.'
+    fi
+    if ! btrfs device stats --check / >/dev/null 2>&1; then
+        warn 'btrfs ya ha contado errores en el disco interno; si hay bloques ilegibles, la copia se cancelará.'
+    fi
+    warn_thunderbolt "$(current_transport "${node##*/}")"
+    say
+    print_disk_table "$node"
+    say '' "Se va a mover la raíz (${ROOT_NODE##*/}, $(human "$ROOT_SIZE"), $(used_space) usados) a ${node##*/}." \
+        "Se BORRA todo lo que hay en ${node##*/}. El resto del disco no se toca." \
+        'Puedes seguir usando el equipo. No desconectes el SSD ni suspendas mientras dure. Si se va la luz, el' \
+        "sistema sigue entero en el disco interno: arranca y vuelve a ejecutar $PROG para empezar la copia de nuevo." ''
+    if ((DRY_RUN)); then
+        printf '[simulación] btrfs replace start -B -K -f %s %s /\n' "$devid" "$node"
+        printf '[simulación] btrfs filesystem resize %s:max /\n' "$devid"
+        printf '[simulación] mkinitcpio -P\n'
+        say '' 'Fin de la simulación: no se ha cambiado nada.'
+        return 0
+    fi
+    if ! confirm_erase "$node"; then die 'la confirmación no coincide' 'No se ha cambiado nada.'; fi
+    STATE_STARTED=$TARGET_PARTUUID
+    STATE_SOURCE=$ROOT_PARTUUID
+    save_state replacing
+    if ! start_replace "$devid" "$node"; then
+        save_state prepared
+        die 'no se pudo iniciar la copia; el sistema sigue en el disco interno' "Mira: journalctl -u $REPLACE_UNIT"
+    fi
+    if ! watch_replace; then
+        journalctl -u "$REPLACE_UNIT" -n 20 --no-pager -o cat 2>/dev/null | grep -E '^(ERROR|WARNING)' | sed 's/^/    /' >&2 || true
+        save_state prepared
+        die 'la copia no terminó; el sistema sigue entero en el disco interno' "Mira: journalctl -u $REPLACE_UNIT"
+    fi
+    finish_migration "$node"
+}
+
+active_swapfile() {
+    # Btrfs refuses to replace a device that holds an active swap file.
+    local name type _rest
+    while read -r name type _rest; do
+        if [[ $type == file ]]; then return 0; fi
+    done < "$PROCFS/swaps"
+    return 1
+}
+
+used_space() {
+    local out
+    out=$(findmnt -nbo USED / 2>/dev/null) || out=0
+    human "${out:-0}"
+}
+
+# ---------------------------------------------------------------------------
+# Games
+# ---------------------------------------------------------------------------
+
+game_launcher() {
+    cat <<'EOF'
+#!/bin/sh
+# Steam's console interface in full screen, inside gamescope.
+# Installed by "aurora-ssd gaming".
+exec gamescope -f -e -- steam -gamepadui "$@"
+EOF
+}
+
+game_desktop() {
+    cat <<EOF
+[Desktop Entry]
+Type=Application
+Name=Steam (gamescope)
+Comment=Steam a pantalla completa, en modo consola
+Exec=$LOCAL_DIR/bin/steam-gamescope
+Icon=steam
+Terminal=false
+Categories=Game;
+EOF
+}
+
+game_session() {
+    cat <<EOF
+[Desktop Entry]
+Type=Application
+Name=Steam (gamescope, experimental)
+Comment=Solo Steam, sin escritorio. Para salir: menú de Steam, Apagar, Cambiar a escritorio
+Exec=$LOCAL_DIR/bin/steam-gamescope
+TryExec=gamescope
+DesktopNames=gamescope
+EOF
+}
+
+cmd_gaming() {
+    local session=$1 package
+    local -a wanted=(steam fex-emu gamescope gamemode) found=() missing=()
+    PROBLEMS=()
+    if [[ $(uname -m) != aarch64 ]]; then problem "este equipo es $(uname -m), no aarch64"; fi
+    if ! command -v pacman >/dev/null 2>&1; then problem 'falta pacman: esto no parece Arch Linux ARM'; fi
+    report_problems
+    load_config
+    read_system
+    if [[ $(detect_stage) != migrated ]]; then
+        warn 'la raíz todavía no está en el SSD: lo que se instale ahora irá al disco interno.'
+    fi
+    # The databases first, so that pacman -Si answers with what exists today.
+    if ! run user_locale pacman -Sy; then die 'no se pudieron actualizar las listas de paquetes: ¿hay red?'; fi
+    for package in "${wanted[@]}"; do
+        if pacman -Si "$package" >/dev/null 2>&1; then found+=("$package"); else missing+=("$package"); fi
+    done
+    if ((${#missing[@]})); then
+        warn "estos paquetes no están en los repositorios configurados: ${missing[*]}" 'Se sigue sin ellos.'
+    fi
+    if ((${#found[@]} == 0)); then die 'no hay nada que instalar'; fi
+    if ! run user_locale pacman -Syu --needed "${found[@]}"; then
+        die 'pacman no terminó; no se ha instalado el lanzador' 'Corrige lo que indique y repite la orden.'
+    fi
+    game_launcher | write_file "$LOCAL_DIR/bin/steam-gamescope" 755
+    game_desktop | write_file "$LOCAL_DIR/share/applications/steam-gamescope.desktop" 644
+    if ((session)); then
+        game_session | write_file "$LOCAL_DIR/share/wayland-sessions/steam-gamescope.desktop" 644
+    fi
+    if ((DRY_RUN)); then
+        say '' 'Fin de la simulación: no se ha cambiado nada.'
+        return 0
+    fi
+    if ((session)); then
+        say 'Sesión experimental añadida: aparece en la pantalla de inicio como «Steam (gamescope, experimental)».'
+    fi
+    say '' 'Listo. Abre «Steam (gamescope)» desde el menú, o Steam normal desde el escritorio.' \
+        'La primera vez, Steam descarga su cliente y te pide la cuenta.'
+}
+
+user_locale() {
+    # pacman talks to the user: give it the locale the user came with.
+    if [[ -n ${ORIGINAL_LC_ALL-} ]]; then LC_ALL=$ORIGINAL_LC_ALL "$@"; else env -u LC_ALL "$@"; fi
+}
+
+# ---------------------------------------------------------------------------
+# Status and assistant
+# ---------------------------------------------------------------------------
+
+stage_name() {
+    case $1 in
+        none) echo 'sin preparar' ;;
+        prepared) echo 'preparado, sin migrar' ;;
+        replacing) echo 'copiando la raíz al SSD' ;;
+        finishing) echo 'raíz en el SSD, faltan los últimos pasos' ;;
+        migrated) echo 'migrado: la raíz está en el SSD' ;;
+        moved) echo 'la raíz está en otro disco, pero no la movió esta instalación de aurora-ssd' ;;
+    esac
+}
+
+cmd_status() {
+    local stage node='' file=$RUN_DIR/early seconds
+    load_config
+    read_system
+    stage=$(detect_stage)
+    say "Etapa:         $(stage_name "$stage")"
+    if [[ $stage == replacing ]]; then
+        say "Copia:         $(replace_status)"
+    elif [[ $stage == prepared && $STATE_STAGE == replacing ]]; then
+        say 'Copia:         la última se cortó a medias; el sistema sigue entero en el disco interno'
+    fi
+    say "Raíz actual:   ${ROOT_NODE##*/} en $ROOT_DISK, $(human "${ROOT_SIZE:-0}")"
+    say "Arranque:      ${BOOT_NODE##*/} en ${BOOT_DISK:-?}"
+    if [[ -z $TARGET_PARTUUID ]]; then
+        say 'Destino:       ninguno elegido'
+    elif node=$(node_of_partuuid "$TARGET_PARTUUID"); then
+        say "Destino:       ${node##*/}, $(human "$(blk SIZE "$node")"), por $(transport_name "$(current_transport "${node##*/}")") (PARTUUID $TARGET_PARTUUID)"
+    else
+        say "Destino:       no conectado (PARTUUID $TARGET_PARTUUID)"
+    fi
+    if [[ ! -r $file || $(read_kv "$file" boot_id) != "$(boot_id)" ]]; then
+        say 'Última sonda:  ninguna en este arranque'
+    elif [[ $(read_kv "$file" seen) == 1 ]]; then
+        seconds=$(read_kv "$file" uptime) || seconds='?'
+        say "Última sonda:  en este arranque vio el SSD a los ${seconds/./,} s, por $(transport_name "$(read_kv "$file" transport)")"
+    else
+        say "Última sonda:  en este arranque NO vio el SSD (esperó $(read_kv "$file" waited) s)"
+    fi
+    status_checks "$stage"
+    if ((${#PROBLEMS[@]})); then
+        say 'Requisitos:    hay problemas'
+        printf '  - %s\n' "${PROBLEMS[@]}"
+    else
+        say 'Requisitos:    todo en orden'
+    fi
+}
+
+status_checks() {
+    # What the other commands ask of the system, looked at again: an update may
+    # have changed it. Fills PROBLEMS.
+    local failures
+    PROBLEMS=()
+    check_root_fs "$1"
+    case $1 in
+        none | prepared) check_boot_chain internal ;;
+        *) check_boot_chain any ;;
+    esac
+    case $1 in
+        none)
+            check_images without || problem 'el initramfs lleva restos de aurora-ssd o no se puede leer: ejecuta «mkinitcpio -P»' ;;
+        prepared | replacing | finishing | migrated)
+            check_images with || problem 'el initramfs no lleva la sonda ni los controladores del SSD: ejecuta «mkinitcpio -P» antes de reiniciar' ;;
+    esac
+    failures=$(boot_copy_failures)
+    if [[ -n $failures ]]; then problem "aurora-limine-check encuentra fallos en el arranque: ${failures//$'\n'/; }"; fi
+}
+
+cmd_assistant() {
+    local stage node reason
+    load_config
+    PROBLEMS=()
+    check_tools
+    report_problems
+    read_system
+    stage=$(detect_stage)
+    say "$PROG $VERSION. Etapa: $(stage_name "$stage")." ''
+    case $stage in
+        none) cmd_prepare '' ;;
+        prepared)
+            if node=$(node_of_partuuid "$TARGET_PARTUUID"); then
+                reason=$(early_problem "$node")
+                if [[ -n $reason ]]; then
+                    die "$reason" "Para elegir otra partición: sudo $PROG prepare" "Para deshacerlo todo: sudo $PROG unprepare"
+                fi
+            fi
+            cmd_migrate
+            ;;
+        replacing | finishing) cmd_migrate ;;
+        migrated)
+            if [[ -e $LOCAL_DIR/bin/steam-gamescope ]]; then
+                cmd_status
+                say '' 'No queda nada por hacer.'
+            else
+                say 'Queda la parte de los juegos (Steam, FEX, gamescope y GameMode).' ''
+                cmd_gaming 0
+            fi
+            ;;
+        *) cmd_status ;;
+    esac
+}
+
+usage_error() {
+    printf '%s: %s\n' "$PROG" "$1" >&2
+    printf 'Prueba «%s --help».\n' "$PROG" >&2
+    exit 2
+}
+
+main() {
+    local command='' target='' session=0
+    # Parse the tools' output in English, but keep UTF-8 for the messages.
+    ORIGINAL_LC_ALL=${LC_ALL-}
+    export LC_ALL=C.UTF-8
+    while (($#)); do
+        case $1 in
+            --dry-run) DRY_RUN=1 ;;
+            --session) session=1 ;;
+            --target)
+                (($# >= 2)) || usage_error '--target necesita una partición'
+                target=$2
+                shift
+                ;;
+            --target=*) target=${1#*=} ;;
+            -h | --help) usage; return 0 ;;
+            -V | --version) say "$PROG $VERSION"; return 0 ;;
+            status | prepare | migrate | unprepare | gaming)
+                [[ -z $command ]] || usage_error "sobra «$1»"
+                command=$1
+                ;;
+            *) usage_error "no conozco «$1»" ;;
+        esac
+        shift
+    done
+    if [[ -n $target && $command != prepare ]]; then usage_error '--target solo vale con «prepare»'; fi
+    if ((session)) && [[ $command != gaming ]]; then usage_error '--session solo vale con «gaming»'; fi
+    require_root
+    umask 022
+    if [[ $command != status ]] && ((!DRY_RUN)); then
+        mkdir -p -- "$RUN_DIR"
+        exec {MAIN_LOCK}> "$RUN_DIR/lock"
+        flock -n "$MAIN_LOCK" || die 'ya hay otro aurora-ssd en marcha'
+        touch -- "$LOG_FILE" && chmod 640 -- "$LOG_FILE" && LOG_READY=1
+        log "== $PROG $VERSION ${command:-assistant}"
+    fi
+    case $command in
+        status) cmd_status ;;
+        prepare) cmd_prepare "$target" ;;
+        migrate) cmd_migrate ;;
+        unprepare) cmd_unprepare ;;
+        gaming) cmd_gaming "$session" ;;
+        '') cmd_assistant ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
